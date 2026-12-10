@@ -1,0 +1,329 @@
+-- ============================================================
+--  TEXTURE REPLACER (CDN + ID modes) + SKYBOX
+-- ============================================================
+
+local CONFIG = {
+    folder = "RivalsReplacements",
+    rescanInterval = 30,
+    skyboxId = 11457548274,
+
+    replacement_rules = {
+        {
+            name        = "Blurry Arena",
+            replace_ids = { 7658055825 },
+            mode        = "cdn",
+            enabled     = true,
+            cdn_url     = "https://raw.githubusercontent.com/FleaNafo/Rivals-Replacements/refs/heads/main/7658055825.png",
+        },
+        {
+            name        = "Profile 1",
+            replace_ids = { 12307734932, 12307583853 },
+            mode        = "id",
+            enabled     = true,
+            -- fill this in with the asset ID these should map to:
+            withId      = nil,
+        },
+    },
+}
+
+-- ============================================================
+--  FILESYSTEM & HTTP
+-- ============================================================
+
+if not isfolder(CONFIG.folder) then
+    pcall(makefolder, CONFIG.folder)
+end
+
+local function httpGet(url)
+    local body
+    pcall(function()
+        if type(request) == "function" then
+            body = request({ Url = url, Method = "GET" }).Body
+        elseif type(http_request) == "function" then
+            body = http_request({ Url = url, Method = "GET" }).Body
+        elseif type(syn) == "table" and type(syn.request) == "function" then
+            body = syn.request({ Url = url, Method = "GET" }).Body
+        else
+            body = game:HttpGet(url, true)
+        end
+    end)
+    return (type(body) == "string" and #body > 0) and body or nil
+end
+
+-- ============================================================
+--  ASSET RESOLVERS
+-- ============================================================
+
+local function resolveCustomAsset(url)
+    if not url then return nil end
+    if type(writefile) ~= "function" or type(getcustomasset) ~= "function" then
+        return nil
+    end
+
+    local filename = url:match("([^/]+)$") or "texture.png"
+    local path = CONFIG.folder .. "/" .. filename
+
+    if not isfile(path) then
+        local body = httpGet(url)
+        if not body then return nil end
+        if not pcall(writefile, path, body) then return nil end
+    end
+
+    local ok, asset = pcall(getcustomasset, path)
+    return ok and asset or nil
+end
+
+local function resolveIdAsset(id)
+    if not id then return nil end
+    return "rbxassetid://" .. tostring(id)
+end
+
+-- ============================================================
+--  BUILD LOOKUP
+-- ============================================================
+
+local lookup = {}
+
+for _, rule in ipairs(CONFIG.replacement_rules) do
+    if rule.enabled then
+        local newAsset
+        if rule.mode == "cdn" then
+            newAsset = resolveCustomAsset(rule.cdn_url)
+        elseif rule.mode == "id" then
+            newAsset = resolveIdAsset(rule.withId)
+        end
+
+        if newAsset then
+            for _, id in ipairs(rule.replace_ids) do
+                lookup[id] = newAsset
+                print(string.format("[Replacer] %s: %d -> %s", rule.name, id, newAsset))
+            end
+        else
+            warn(string.format("[Replacer] skipped '%s' — missing target (mode=%s, withId=%s)",
+                rule.name, tostring(rule.mode), tostring(rule.withId)))
+        end
+    end
+end
+
+-- ============================================================
+--  APPLY TEXTURES INSTANTLY
+-- ============================================================
+
+local PROPS = {
+    Decal           = { "Texture" },
+    Texture         = { "Texture" },
+    ImageLabel      = { "Image" },
+    ImageButton     = { "Image" },
+    ParticleEmitter = { "Texture" },
+    Beam            = { "Texture" },
+    Trail           = { "Texture" },
+    MeshPart        = { "TextureID" },
+    SpecialMesh     = { "TextureId" },
+}
+
+local processed = setmetatable({}, { __mode = "k" })
+
+local function applyTo(obj)
+    if processed[obj] then return end
+    local props = PROPS[obj.ClassName]
+    if not props then return end
+
+    for _, prop in ipairs(props) do
+        local ok, cur = pcall(function() return obj[prop] end)
+        if ok and type(cur) == "string" and cur ~= "" then
+            local id = tonumber(cur:match("(%d+)"))
+            local newAsset = id and lookup[id]
+            if newAsset and newAsset ~= cur then
+                pcall(function() obj[prop] = newAsset end)
+            end
+        end
+    end
+
+    processed[obj] = true
+end
+
+local function scan()
+    for _, root in ipairs({ workspace, game:GetService("Lighting") }) do
+        local ok, list = pcall(function()
+            return root:QueryDescendants(
+                "Decal,Texture,ImageLabel,ImageButton,ParticleEmitter,Beam,Trail,MeshPart,SpecialMesh"
+            )
+        end)
+        if ok and list then
+            for _, o in ipairs(list) do
+                applyTo(o)
+            end
+        end
+    end
+end
+
+-- Initial scan and watcher
+scan()
+workspace.DescendantAdded:Connect(function(o)
+    if PROPS[o.ClassName] then task.defer(applyTo, o) end
+end)
+game:GetService("Lighting").DescendantAdded:Connect(function(o)
+    if PROPS[o.ClassName] then task.defer(applyTo, o) end
+end)
+
+-- ============================================================
+--  SKYBOX INSTANTLY
+-- ============================================================
+
+local function applySkybox(id)
+    local Lighting = game:GetService("Lighting")
+    local sky = Lighting:FindFirstChildOfClass("Sky")
+    if not sky then
+        sky = Instance.new("Sky")
+        sky.Name = "MamboSky"
+        sky.Parent = Lighting
+    end
+    local asset = "rbxassetid://" .. tostring(id)
+    sky.SkyboxBk = asset
+    sky.SkyboxDn = asset
+    sky.SkyboxFt = asset
+    sky.SkyboxLf = asset
+    sky.SkyboxRt = asset
+    sky.SkyboxUp = asset
+end
+
+applySkybox(CONFIG.skyboxId)
+
+-- ============================================================
+--  REMOVE ARMS + CLOTHES (CLIENT-SIDED)
+-- ============================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+
+local ARM_NAMES = {
+    ["Right Arm"] = true, ["Left Arm"] = true, -- R6
+    ["RightUpperArm"] = true, ["RightLowerArm"] = true, ["RightHand"] = true, -- R15
+    ["LeftUpperArm"] = true, ["LeftLowerArm"] = true, ["LeftHand"] = true, -- R15
+}
+
+local function isClothing(obj)
+    return obj:IsA("Shirt") or obj:IsA("Pants") or obj:IsA("ShirtGraphic")
+end
+
+local function stripCharacter(char)
+    local function tryStrip(obj)
+        if obj and obj.Parent and (ARM_NAMES[obj.Name] or isClothing(obj)) then
+            pcall(function() obj:Destroy() end)
+        end
+    end
+
+    for _, obj in ipairs(char:GetDescendants()) do
+        tryStrip(obj)
+    end
+
+    char.DescendantAdded:Connect(function(obj)
+        task.defer(tryStrip, obj)
+    end)
+end
+
+if LocalPlayer.Character then
+    stripCharacter(LocalPlayer.Character)
+end
+LocalPlayer.CharacterAdded:Connect(stripCharacter)
+
+-- Hide Viewmodel (First-Person Arms)
+local function hideViewmodelArms()
+    local viewmodels = workspace:FindFirstChild("ViewModels")
+    if not viewmodels then return end
+
+    local firstPerson = viewmodels:FindFirstChild("FirstPerson")
+    if not firstPerson then return end
+
+    for _, obj in ipairs(firstPerson:GetDescendants()) do
+        if obj:IsA("BasePart") and ARM_NAMES[obj.Name] then
+            pcall(function() obj.LocalTransparencyModifier = 1 end)
+        end
+    end
+
+    firstPerson.DescendantAdded:Connect(function(obj)
+        if obj:IsA("BasePart") and ARM_NAMES[obj.Name] then
+            task.defer(function() pcall(function() obj.LocalTransparencyModifier = 1 end) end)
+        end
+    end)
+end
+
+hideViewmodelArms()
+workspace.DescendantAdded:Connect(function(obj)
+    if obj.Name == "ViewModels" then task.defer(hideViewmodelArms) end
+end)
+
+RunService.RenderStepped:Connect(function()
+    local viewmodels = workspace:FindFirstChild("ViewModels")
+    if not viewmodels then return end
+    local firstPerson = viewmodels:FindFirstChild("FirstPerson")
+    if not firstPerson then return end
+
+    for _, obj in ipairs(firstPerson:GetDescendants()) do
+        if obj:IsA("BasePart") and ARM_NAMES[obj.Name] then
+            pcall(function() obj.LocalTransparencyModifier = 1 end)
+        end
+    end
+end)
+
+-- ============================================================
+--  MINECRAFT FONT CHANGER
+-- ============================================================
+
+local TargetFont = Enum.Font.Arcade
+local TargetFontFace = Font.fromEnum(Enum.Font.Arcade)
+
+local function isProtected(instance)
+    local name = string.lower(instance.Name)
+    local parentName = instance.Parent and string.lower(instance.Parent.Name) or ""
+    
+    if string.find(name, "logo") or string.find(parentName, "logo") then
+        return true
+    end
+    if string.find(name, "menu") or string.find(parentName, "menu") then
+        return true
+    end
+    if string.find(name, "topbar") or string.find(parentName, "topbar") then
+        return true
+    end
+    if string.find(name, "party") or string.find(parentName, "party") then
+        return true
+    end
+    
+    return false
+end
+
+local function applyMinecraftFont(instance)
+    pcall(function()
+        if instance:IsA("TextLabel") or instance:IsA("TextButton") or instance:IsA("TextBox") then
+            if isProtected(instance) then return end
+            
+            instance.Font = TargetFont
+            instance.FontFace = TargetFontFace
+        end
+    end)
+end
+
+local function scanAndWatchFont(parent)
+    pcall(function()
+        for _, descendant in pairs(parent:GetDescendants()) do
+            applyMinecraftFont(descendant)
+        end
+        parent.DescendantAdded:Connect(applyMinecraftFont)
+    end)
+end
+
+scanAndWatchFont(LocalPlayer:WaitForChild("PlayerGui"))
+scanAndWatchFont(game:GetService("TextChatService"))
+scanAndWatchFont(workspace)
+
+pcall(function()
+    game:GetService("StarterGui"):SetCore("SendNotification", {
+        Title = "Minecraft Font",
+        Text = "Made by @ns91 on dc aka wildcat", 
+        Duration = 3 
+    })
+end)
+
+print("applied without issues. enjoy")
